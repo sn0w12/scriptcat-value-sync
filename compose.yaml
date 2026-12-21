@@ -1,0 +1,17 @@
+services:
+  value-sync:
+    build: .
+    image: scriptcat-value-sync:latest
+    restart: unless-stopped
+    ports:
+      - "8080:8080"
+    environment:
+      SYNC_TOKEN: "${SYNC_TOKEN:?set SYNC_TOKEN in your environment or .env}"
+      PUBLIC_URL: "${PUBLIC_URL:-}"
+      POLL_INTERVAL_MS: "5000"
+      LOCAL_WATCH_INTERVAL_MS: "500"
+    volumes:
+      - value-sync-data:/data
+
+volumes:
+  value-sync-data:
