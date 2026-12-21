@@ -9,7 +9,7 @@ import (
 	"text/template"
 )
 
-const Version = "1.0.0"
+const Version = "1.1.0"
 
 //go:embed engine.js
 var engineTemplateSource string

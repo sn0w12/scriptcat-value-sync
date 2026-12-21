@@ -9,6 +9,7 @@
 // @grant        GM_setValue
 // @grant        GM_deleteValue
 // @grant        GM_listValues
+// @grant        GM_addValueChangeListener
 // @grant        GM_xmlhttpRequest
 // @grant        GM_registerMenuCommand
 // @grant        GM_notification
@@ -29,6 +30,8 @@ const RESERVED_PREFIX = "__vsync__";
 const KEY_SERVER = RESERVED_PREFIX + ":server";
 const KEY_TOKEN = RESERVED_PREFIX + ":token";
 const KEY_STATE = RESERVED_PREFIX + ":state";
+const KEY_OUTBOX = RESERVED_PREFIX + ":outbox";
+const KEY_GROUP = RESERVED_PREFIX + ":group";
 const REQUEST_TIMEOUT_MS = 20000;
 const PAGE_LIMIT = 500;
 const MAX_PUSH_CHANGES = 200;
@@ -49,13 +52,31 @@ let running = false;
 let rerun = false;
 let rerunForce = false;
 let rerunManual = false;
+const outboxPending = new Map();
+const processedOutboxIds = new Set();
 
 function isReservedKey(key) {
   return typeof key === "string" && key.startsWith(RESERVED_PREFIX);
 }
 
 function freshState() {
-  return { version: 1, serverId: "", cursor: 0, etag: "", synced: Object.create(null) };
+  return {
+    version: 1,
+    serverId: "",
+    cursor: 0,
+    etag: "",
+    synced: Object.create(null),
+    external: Object.create(null),
+  };
+}
+
+function sanitizeExternal(raw) {
+  const external = Object.create(null);
+  if (!raw || typeof raw !== "object") return external;
+  for (const key of Object.keys(raw)) {
+    if (!isReservedKey(key) && raw[key] === true) external[key] = true;
+  }
+  return external;
 }
 
 function sanitizeSynced(raw) {
@@ -84,6 +105,7 @@ function loadState() {
         cursor: Number.isFinite(cursor) && cursor > 0 ? Math.floor(cursor) : 0,
         etag: typeof raw.etag === "string" ? raw.etag : "",
         synced: sanitizeSynced(raw.synced),
+        external: sanitizeExternal(raw.external),
       };
     }
   } catch (err) {
@@ -107,6 +129,16 @@ function getServer() {
 function getToken() {
   const stored = GM_getValue(KEY_TOKEN);
   return typeof stored === "string" ? stored.trim() : "";
+}
+
+function publishEngineConfig() {
+  try {
+    const stored = GM_getValue(KEY_SERVER);
+    if (typeof stored !== "string" || !stored.trim()) GM_setValue(KEY_SERVER, DEFAULT_SERVER);
+    GM_setValue(KEY_GROUP, GROUP);
+  } catch (error) {
+    console.warn("[vsync] could not publish engine config", error);
+  }
 }
 
 function canonicalJSON(value) {
@@ -172,7 +204,7 @@ function pendingLocalChanges() {
     }
   }
   for (const key of Object.keys(state.synced).sort()) {
-    if (isReservedKey(key)) continue;
+    if (isReservedKey(key) || state.external[key]) continue;
     const synced = state.synced[key];
     if (!synced || synced.deleted) continue;
     if (!local.has(key)) {
@@ -180,6 +212,60 @@ function pendingLocalChanges() {
     }
   }
   return pending;
+}
+
+function processOutboxMessage(message, fromPoll) {
+  if (!message || typeof message !== "object") return;
+  const id = typeof message.id === "string" && message.id ? message.id : null;
+  if (!id || processedOutboxIds.has(id)) return;
+  const key = message.key;
+  if (typeof key !== "string" || !key || isReservedKey(key)) return;
+  let change;
+  if (message.deleted === true) {
+    change = { key, hash: null, deleted: true };
+  } else {
+    if (!Object.prototype.hasOwnProperty.call(message, "value")) return;
+    change = { key, value: message.value, hash: hashValue(message.value), deleted: false };
+  }
+  processedOutboxIds.add(id);
+  if (processedOutboxIds.size > 200) {
+    processedOutboxIds.delete(processedOutboxIds.values().next().value);
+  }
+  state.external[key] = true;
+  outboxPending.set(key, change);
+  try {
+    saveState();
+  } catch (error) {
+    console.warn("[vsync] could not persist external key state", error);
+  }
+  if (!fromPoll) void requestTick(false, false);
+}
+
+function pollOutbox() {
+  let message = null;
+  try {
+    message = GM_getValue(KEY_OUTBOX, null);
+  } catch (error) {
+    console.warn("[vsync] could not read outbox", error);
+    return;
+  }
+  processOutboxMessage(message, true);
+}
+
+function startOutboxListener() {
+  try {
+    if (GM_getValue(KEY_OUTBOX, undefined) === undefined) GM_setValue(KEY_OUTBOX, null);
+  } catch (error) {
+    console.warn("[vsync] could not initialize outbox", error);
+  }
+  if (typeof GM_addValueChangeListener !== "function") return;
+  try {
+    GM_addValueChangeListener(KEY_OUTBOX, (_name, _oldValue, newValue) => {
+      processOutboxMessage(newValue, false);
+    });
+  } catch (error) {
+    console.warn("[vsync] could not listen for outbox updates", error);
+  }
 }
 
 function headerValue(headers, name) {
@@ -319,12 +405,15 @@ function applyRemoteChange(change) {
   const key = change.key;
   const synced = state.synced[key];
   if (synced && synced.rev >= rev) return;
-  const currentValue = GM_getValue(key);
-  const currentHash = currentValue === undefined ? null : hashValue(currentValue);
-  const syncedHash = synced && !synced.deleted ? synced.hash : null;
-  if (currentHash !== syncedHash) return;
+  if (outboxPending.has(key)) return;
+  if (!state.external[key]) {
+    const currentValue = GM_getValue(key);
+    const currentHash = currentValue === undefined ? null : hashValue(currentValue);
+    const syncedHash = synced && !synced.deleted ? synced.hash : null;
+    if (currentHash !== syncedHash) return;
+  }
   if (change.deleted === true) {
-    if (currentValue !== undefined) GM_deleteValue(key);
+    if (state.external[key] || GM_getValue(key) !== undefined) GM_deleteValue(key);
     state.synced[key] = { rev, hash: null, deleted: true };
     return;
   }
@@ -371,14 +460,24 @@ async function pullRemote(config) {
 }
 
 async function runTick(forceNetwork, manual) {
+  pollOutbox();
   const config = { server: getServer(), token: getToken() };
   if (!config.server || !config.token) {
     if (manual) notify("Value Sync", "Set the server URL and API token from the script menu first.");
     return null;
   }
-  const pending = pendingLocalChanges();
+  const outboxSnapshot = Array.from(outboxPending.entries());
+  const byKey = new Map();
+  for (const change of pendingLocalChanges()) byKey.set(change.key, change);
+  for (const [key, change] of outboxSnapshot) byKey.set(key, change);
+  const pending = Array.from(byKey.values());
   if (pending.length === 0 && !forceNetwork) return "skipped";
-  if (pending.length > 0) await pushPending(config, pending);
+  if (pending.length > 0) {
+    await pushPending(config, pending);
+    for (const [key, change] of outboxSnapshot) {
+      if (outboxPending.get(key) === change) outboxPending.delete(key);
+    }
+  }
   return (await pullRemote(config)) ? "more" : "done";
 }
 
@@ -551,6 +650,8 @@ function registerMenus() {
 
 return new Promise((resolve, reject) => {
   try {
+    publishEngineConfig();
+    startOutboxListener();
     registerMenus();
     setInterval(() => {
       void requestTick(false, false);

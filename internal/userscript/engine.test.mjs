@@ -213,9 +213,12 @@ class FakeServer {
 
 let browserCounter = 0;
 
-function createBrowser(serverUrl, { hooks = {} } = {}) {
+function createBrowser(serverUrl, { hooks = {}, staleExternal = false } = {}) {
   const id = ++browserCounter;
   const store = new Map();
+  const cache = new Map();
+  const listeners = new Map();
+  let listenerSeq = 0;
   const menus = new Map();
   const notifications = [];
   const intervals = [];
@@ -284,16 +287,31 @@ function createBrowser(serverUrl, { hooks = {} } = {}) {
       return timeouts.length;
     },
     GM_getValue(key, defaultValue) {
-      return store.has(key) ? clone(store.get(key)) : defaultValue;
+      const source = staleExternal ? cache : store;
+      return source.has(key) ? clone(source.get(key)) : defaultValue;
     },
     GM_setValue(key, value) {
-      store.set(key, clone(value));
+      if (value === undefined) {
+        store.delete(key);
+        cache.delete(key);
+        return;
+      }
+      const next = clone(value);
+      store.set(key, next);
+      cache.set(key, clone(next));
     },
     GM_deleteValue(key) {
       store.delete(key);
+      cache.delete(key);
     },
     GM_listValues() {
-      return Array.from(store.keys());
+      return Array.from((staleExternal ? cache : store).keys());
+    },
+    GM_addValueChangeListener(name, fn) {
+      const list = listeners.get(name) || [];
+      list.push({ id: ++listenerSeq, fn });
+      listeners.set(name, list);
+      return listenerSeq;
     },
     GM_registerMenuCommand(name, fn, options = {}) {
       menus.set(options.id || name, { name, fn, options });
@@ -324,6 +342,10 @@ function createBrowser(serverUrl, { hooks = {} } = {}) {
     loadEngine({ group, defaultServer = serverUrl, storageName = "vsync-" + group }) {
       const code = renderEngine({ group, storageName, serverUrl: defaultServer });
       const base = intervals.length;
+      if (staleExternal) {
+        cache.clear();
+        for (const [key, value] of store) cache.set(key, clone(value));
+      }
       vm.runInNewContext("(function(){\n" + code + "\n})()", sandbox, { filename: `sync-engine-${group}.js` });
       activeLocalTick = intervals[base].fn;
       activeRemoteTick = intervals[base + 1].fn;
@@ -344,6 +366,14 @@ function createBrowser(serverUrl, { hooks = {} } = {}) {
     },
     deleteUser(key) {
       store.delete(key);
+    },
+    externalWrite(key, value) {
+      const oldValue = store.has(key) ? clone(store.get(key)) : undefined;
+      const next = clone(value);
+      store.set(key, next);
+      for (const { fn } of [...(listeners.get(key) || [])]) {
+        fn(key, oldValue, clone(next), true);
+      }
     },
     userKeys() {
       return Array.from(store.keys())
@@ -773,4 +803,47 @@ test("local writes made while a remote poll is in flight are not lost", async (t
   await a.idle();
   assert.equal(server.snapshot("team").race.value, "local-second");
   assert.equal(a.getUser("race"), "local-second");
+});
+
+test("outbox updates sync keys the engine cannot see through its local value cache", async (t) => {
+  const server = await new FakeServer().start();
+  t.after(() => server.stop());
+  const a = createBrowser(server.url, { staleExternal: true });
+  await startBrowser(server, { browser: a });
+  const key = "simpcity-tracking:v1:thread:243041:device-1";
+  const record = { threadId: "243041", postId: "103", publishedAt: 1710000103, page: 2, viewedAt: 1000 };
+
+  a.externalWrite(key, record);
+  a.runLocal();
+  await a.idle();
+  assert.equal(server.groups.size, 0, "stale engine cache does not discover the external key");
+
+  a.externalWrite("__vsync__:outbox", { id: "msg-1", key, value: record, deleted: false });
+  await a.idle();
+  assert.deepEqual(server.snapshot("team")[key].value, record);
+
+  a.runLocal();
+  await a.idle();
+  assert.deepEqual(server.snapshot("team")[key].value, record, "stale cache absence must not push a tombstone");
+
+  const remoteRecord = { threadId: "243041", postId: "200", publishedAt: 1710000200, page: 4, viewedAt: 2 };
+  server.pushDirect("team", [{ key, value: remoteRecord }]);
+  a.runRemote();
+  await a.idle();
+  assert.deepEqual(a.store.get(key), remoteRecord, "remote update is applied to an external key");
+
+  const updated = { threadId: "243041", postId: "201", publishedAt: 1710000201, page: 4, viewedAt: 3 };
+  a.externalWrite(key, updated);
+  a.externalWrite("__vsync__:outbox", { id: "msg-2", key, value: updated, deleted: false });
+  await a.idle();
+  assert.deepEqual(server.snapshot("team")[key].value, updated);
+
+  a.runRemote();
+  await a.idle();
+  assert.equal(a.store.get(key).postId, "201", "pull after local outbox push does not overwrite it");
+
+  a.loadEngine({ group: "team", defaultServer: server.url });
+  await a.idle();
+  assert.equal(a.store.get(key).postId, "201");
+  assert.equal(server.snapshot("team")[key].value.postId, "201");
 });
