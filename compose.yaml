@@ -4,7 +4,7 @@ services:
     image: scriptcat-value-sync:latest
     restart: unless-stopped
     ports:
-      - "8080:8080"
+      - "${PUBLIC_PORT:-8080}:8080"
     environment:
       SYNC_TOKEN: "${SYNC_TOKEN:?set SYNC_TOKEN in your environment or .env}"
       PUBLIC_URL: "${PUBLIC_URL:-}"

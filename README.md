@@ -30,6 +30,8 @@ cp .env.example .env
 docker compose up -d --build
 ```
 
+`compose.yaml` publishes `${PUBLIC_PORT:-8080}` on the host and maps it to container port 8080. Set `PUBLIC_PORT` in `.env` or the environment to use a different host port.
+
 The image is a multi-stage build: Go builds a static binary with the userscript embedded, and the runtime image is `scratch` running as UID 65532 with a `/data` volume for the SQLite database. To use a bind mount instead of a named volume, make the host directory writable by UID 65532.
 
 ## Connect ScriptCat
