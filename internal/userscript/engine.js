@@ -33,6 +33,10 @@ const KEY_STATE = RESERVED_PREFIX + ":state";
 const KEY_OUTBOX = RESERVED_PREFIX + ":outbox";
 const KEY_GROUP = RESERVED_PREFIX + ":group";
 const REQUEST_TIMEOUT_MS = 20000;
+const POLL_REQUEST_GRACE_MS = 15000;
+const STREAM_OPEN_TIMEOUT_MS = 10000;
+const STREAM_IDLE_TIMEOUT_MS = 60000;
+const STREAM_RECONNECT_DELAY_MS = 1000;
 const PAGE_LIMIT = 500;
 const MAX_PUSH_CHANGES = 200;
 const MAX_PUSH_BYTES = 8 * 1024 * 1024;
@@ -52,6 +56,16 @@ let running = false;
 let rerun = false;
 let rerunForce = false;
 let rerunManual = false;
+let rerunWaitMs = 0;
+let pollTimer = null;
+let activePollAbort = null;
+let streamSeq = 0;
+let streamHandle = null;
+let streamReconnectTimer = null;
+let streamActive = false;
+let streamUnsupported = false;
+let streamNoDataFailures = 0;
+let activeStreamConn = null;
 const outboxPending = new Map();
 const processedOutboxIds = new Set();
 
@@ -196,6 +210,7 @@ function pendingLocalChanges() {
   const local = localValues();
   const pending = [];
   for (const key of Array.from(local.keys()).sort()) {
+    if (state.external[key]) continue;
     const value = local.get(key);
     const hash = hashValue(value);
     const synced = state.synced[key];
@@ -280,7 +295,8 @@ function headerValue(headers, name) {
   return "";
 }
 
-function apiRequest(config, method, path, body, extraHeaders) {
+function apiRequest(config, method, path, body, extraHeaders, options) {
+  const waitMs = options && options.waitMs > 0 ? options.waitMs : 0;
   return new Promise((resolve, reject) => {
     const headers = Object.assign({
       "Authorization": "Bearer " + config.token,
@@ -289,12 +305,12 @@ function apiRequest(config, method, path, body, extraHeaders) {
     if (body !== null && body !== undefined) {
       headers["Content-Type"] = "application/json";
     }
-    GM_xmlhttpRequest({
+    const handle = GM_xmlhttpRequest({
       method,
       url: config.server + path,
       headers,
       data: body === null || body === undefined ? undefined : body,
-      timeout: REQUEST_TIMEOUT_MS,
+      timeout: waitMs > 0 ? waitMs + POLL_REQUEST_GRACE_MS : REQUEST_TIMEOUT_MS,
       responseType: "text",
       onload(res) {
         resolve({
@@ -314,9 +330,14 @@ function apiRequest(config, method, path, body, extraHeaders) {
         reject(new Error("request timed out"));
       },
       onabort() {
-        reject(new Error("request aborted"));
+        const err = new Error("request aborted");
+        err.aborted = true;
+        reject(err);
       },
     });
+    if (options && typeof options.onHandle === "function") {
+      options.onHandle(handle);
+    }
   });
 }
 
@@ -422,13 +443,54 @@ function applyRemoteChange(change) {
   state.synced[key] = { rev, hash: hashValue(change.value), deleted: false };
 }
 
-async function pullRemote(config) {
+function applyPullData(data, etag) {
+  if (!data || !Array.isArray(data.changes)) {
+    throw new Error("invalid pull response from server");
+  }
+  for (const change of data.changes) applyRemoteChange(change);
+  const cursor = Number(data.cursor);
+  if (!Number.isFinite(cursor)) {
+    throw new Error("pull response is missing a cursor");
+  }
+  if (typeof data.server === "string") state.serverId = data.server;
+  state.cursor = Math.max(state.cursor, Math.floor(cursor));
+  state.etag = typeof etag === "string" ? etag : "";
+  saveState();
+  return data.hasMore === true;
+}
+
+async function pullRemote(config, waitMs) {
   for (let page = 0; page < MAX_PAGES_PER_PULL; page++) {
     const headers = {};
     if (state.etag) headers["If-None-Match"] = state.etag;
+    const wait = page === 0 && waitMs > 0 ? waitMs : 0;
     let path = apiBase + "/changes?since=" + encodeURIComponent(String(state.cursor)) + "&limit=" + PAGE_LIMIT;
     if (state.serverId) path += "&server=" + encodeURIComponent(state.serverId);
-    const res = await apiRequest(config, "GET", path, null, headers);
+    if (wait > 0) path += "&wait=" + encodeURIComponent(String(wait));
+    let res;
+    if (wait > 0) {
+      let abort = null;
+      const options = {
+        waitMs: wait,
+        onHandle(handle) {
+          if (!handle || typeof handle.abort !== "function") return;
+          abort = () => {
+            try {
+              handle.abort();
+            } catch (_) {
+            }
+          };
+          activePollAbort = abort;
+        },
+      };
+      try {
+        res = await apiRequest(config, "GET", path, null, headers, options);
+      } finally {
+        if (activePollAbort === abort) activePollAbort = null;
+      }
+    } else {
+      res = await apiRequest(config, "GET", path, null, headers);
+    }
     if (res.status === 304) return false;
     if (res.status === 409) {
       const err = new Error("server cursor is behind client; resetting local sync state");
@@ -442,24 +504,449 @@ async function pullRemote(config) {
     } catch (_) {
       throw new Error("invalid pull response from server");
     }
-    if (!data || !Array.isArray(data.changes)) {
-      throw new Error("invalid pull response from server");
-    }
-    for (const change of data.changes) applyRemoteChange(change);
-    const cursor = Number(data.cursor);
-    if (!Number.isFinite(cursor)) {
-      throw new Error("pull response is missing a cursor");
-    }
-    if (typeof data.server === "string") state.serverId = data.server;
-    state.cursor = Math.max(state.cursor, Math.floor(cursor));
-    state.etag = headerValue(res.headers, "ETag");
-    saveState();
-    if (!data.hasMore) return false;
+    if (!applyPullData(data, headerValue(res.headers, "ETag"))) return false;
   }
   return true;
 }
 
-async function runTick(forceNetwork, manual) {
+function fallbackStreamError(message) {
+  const err = new Error(message);
+  err.fallback = true;
+  return err;
+}
+
+function streamPath() {
+  let path = apiBase + "/stream?since=" + encodeURIComponent(String(state.cursor)) + "&limit=" + PAGE_LIMIT;
+  if (state.serverId) path += "&server=" + encodeURIComponent(state.serverId);
+  return path;
+}
+
+function cancelStreamReader(conn) {
+  if (!conn || !conn.reader) return;
+  const reader = conn.reader;
+  conn.reader = null;
+  try {
+    const pending = reader.cancel();
+    if (pending && typeof pending.catch === "function") pending.catch(() => {});
+  } catch (_) {
+  }
+}
+
+function closeStream() {
+  if (streamReconnectTimer !== null) {
+    clearTimeout(streamReconnectTimer);
+    streamReconnectTimer = null;
+  }
+  streamSeq++;
+  const conn = activeStreamConn;
+  activeStreamConn = null;
+  if (conn) {
+    if (conn.openTimer !== null) {
+      clearTimeout(conn.openTimer);
+      conn.openTimer = null;
+    }
+    if (conn.endTimer !== null) {
+      clearTimeout(conn.endTimer);
+      conn.endTimer = null;
+    }
+    if (conn.idleTimer !== null) {
+      clearTimeout(conn.idleTimer);
+      conn.idleTimer = null;
+    }
+    cancelStreamReader(conn);
+  }
+  const handle = streamHandle;
+  streamHandle = null;
+  streamActive = false;
+  if (handle && typeof handle.abort === "function") {
+    try {
+      handle.abort();
+    } catch (_) {
+    }
+  }
+}
+
+function scheduleStream(delayMs) {
+  if (streamUnsupported || streamActive || streamReconnectTimer !== null) return;
+  if (!getServer() || !getToken()) return;
+  const delay = Math.max(delayMs || 0, runtime.retryAfter - Date.now(), 0);
+  streamReconnectTimer = setTimeout(() => {
+    streamReconnectTimer = null;
+    if (runtime.retryAfter > Date.now()) {
+      scheduleStream(0);
+      return;
+    }
+    if (!getServer() || !getToken()) return;
+    openStream();
+  }, delay);
+}
+
+function scheduleBackground() {
+  if (!getServer() || !getToken()) return;
+  if (streamUnsupported) {
+    scheduleNextPoll();
+    return;
+  }
+  scheduleStream(0);
+}
+
+function finishStream(conn, err) {
+  if (!conn || conn.seq !== streamSeq || conn.finished) return;
+  conn.finished = true;
+  if (conn.openTimer !== null) {
+    clearTimeout(conn.openTimer);
+    conn.openTimer = null;
+  }
+  if (conn.endTimer !== null) {
+    clearTimeout(conn.endTimer);
+    conn.endTimer = null;
+  }
+  if (conn.idleTimer !== null) {
+    clearTimeout(conn.idleTimer);
+    conn.idleTimer = null;
+  }
+  if (activeStreamConn === conn) activeStreamConn = null;
+  cancelStreamReader(conn);
+  if (streamHandle === conn.handle) streamHandle = null;
+  streamSeq++;
+  streamActive = false;
+  const handle = conn.handle;
+  if (err && err.fallback) {
+    if (handle && typeof handle.abort === "function") {
+      try {
+        handle.abort();
+      } catch (_) {
+      }
+    }
+    streamUnsupported = true;
+    scheduleNextPoll();
+    return;
+  }
+  if (!err) {
+    scheduleStream(STREAM_RECONNECT_DELAY_MS);
+    return;
+  }
+  if (handle && typeof handle.abort === "function") {
+    try {
+      handle.abort();
+    } catch (_) {
+    }
+  }
+  recordError(err, false);
+  scheduleStream(0);
+}
+
+function markStreamOnline(conn) {
+  if (conn.seq !== streamSeq) return;
+  streamActive = true;
+  streamNoDataFailures = 0;
+  if (pollTimer !== null) {
+    clearTimeout(pollTimer);
+    pollTimer = null;
+  }
+  runtime.failures = 0;
+  runtime.retryAfter = 0;
+  runtime.lastError = "";
+  runtime.loggedError = "";
+}
+
+function noteStreamActivity(conn) {
+  if (conn.seq !== streamSeq || conn.finished) return;
+  if (conn.openTimer !== null) {
+    clearTimeout(conn.openTimer);
+    conn.openTimer = null;
+  }
+  if (conn.idleTimer !== null) clearTimeout(conn.idleTimer);
+  conn.idleTimer = setTimeout(() => {
+    conn.idleTimer = null;
+    if (conn.seq !== streamSeq || conn.finished) return;
+    finishStream(conn, new Error("stream timed out waiting for data"));
+  }, STREAM_IDLE_TIMEOUT_MS);
+}
+
+function handleStreamReset() {
+  resetBackoff();
+  state = freshState();
+  saveState();
+  closeStream();
+  void requestTick(true, false, 0);
+}
+
+function handleSSEBlock(conn, block) {
+  let eventName = "";
+  const dataLines = [];
+  for (const line of block.split("\n")) {
+    if (!line || line.startsWith(":")) continue;
+    const sep = line.indexOf(":");
+    const field = sep >= 0 ? line.slice(0, sep) : line;
+    let value = sep >= 0 ? line.slice(sep + 1) : "";
+    if (value.startsWith(" ")) value = value.slice(1);
+    if (field === "event") eventName = value;
+    else if (field === "data") dataLines.push(value);
+  }
+  if (dataLines.length === 0) return;
+  const data = dataLines.join("\n");
+  if (eventName === "reset") {
+    handleStreamReset();
+    return;
+  }
+  if (eventName !== "changes") return;
+  let parsed;
+  try {
+    parsed = JSON.parse(data);
+  } catch (_) {
+    console.warn("[vsync] invalid stream event from server");
+    return;
+  }
+  try {
+    applyPullData(parsed, "");
+  } catch (err) {
+    console.warn("[vsync] invalid stream change payload", err);
+    return;
+  }
+  runtime.failures = 0;
+  runtime.retryAfter = 0;
+  runtime.lastSyncAt = Date.now();
+  runtime.lastError = "";
+  runtime.loggedError = "";
+  if (conn.seq !== streamSeq) return;
+}
+
+function consumeSSE(conn, text) {
+  conn.buffer = (conn.buffer + text).replace(/\r\n/g, "\n");
+  for (;;) {
+    const idx = conn.buffer.indexOf("\n\n");
+    if (idx < 0) return;
+    const block = conn.buffer.slice(0, idx);
+    conn.buffer = conn.buffer.slice(idx + 2);
+    handleSSEBlock(conn, block);
+    if (conn.seq !== streamSeq || conn.finished) return;
+  }
+}
+
+function ingestStreamChunk(conn, text) {
+  if (!text) return;
+  noteStreamActivity(conn);
+  if (!conn.mode) {
+    conn.probe += text;
+    const trimmed = conn.probe.trimStart();
+    if (!trimmed) return;
+    if (trimmed[0] === "{") {
+      conn.mode = "raw";
+      conn.raw = conn.probe;
+      conn.probe = "";
+      return;
+    }
+    if (trimmed[0] === ":") {
+      conn.mode = "sse";
+      const pending = conn.probe;
+      conn.probe = "";
+      markStreamOnline(conn);
+      consumeSSE(conn, pending);
+      return;
+    }
+    if (trimmed.includes("\n")) {
+      if (/^(event|data|id|retry):/.test(trimmed)) {
+        conn.mode = "sse";
+        const pending = conn.probe;
+        conn.probe = "";
+        markStreamOnline(conn);
+        consumeSSE(conn, pending);
+      } else {
+        conn.mode = "raw";
+        conn.raw = conn.probe;
+        conn.probe = "";
+      }
+      return;
+    }
+    if (trimmed.length > 64) {
+      conn.mode = "raw";
+      conn.raw = conn.probe;
+      conn.probe = "";
+    }
+    return;
+  }
+  if (conn.mode === "raw") {
+    conn.raw += text;
+    return;
+  }
+  consumeSSE(conn, text);
+}
+
+function finishStreamRaw(conn) {
+  if (conn.seq !== streamSeq || conn.finished) return;
+  const raw = conn.raw.trim();
+  let data = null;
+  try {
+    data = JSON.parse(raw);
+  } catch (_) {
+  }
+  if (data && (data.code === "server_reset" || data.code === "cursor_ahead")) {
+    handleStreamReset();
+    return;
+  }
+  if (conn.status === 404 || conn.status === 405 || conn.status === 501) {
+    finishStream(conn, fallbackStreamError("stream endpoint unavailable"));
+    return;
+  }
+  if (conn.status === 401 || (data && data.error === "unauthorized")) {
+    finishStream(conn, new Error("unauthorized: check the API token"));
+    return;
+  }
+  let message = "";
+  if (data && typeof data.error === "string") message = data.error;
+  if (conn.status) message = message ? message + " (HTTP " + conn.status + ")" : "HTTP " + conn.status;
+  finishStream(conn, new Error(message || "invalid stream response from server"));
+}
+
+function markStreamEnded(conn) {
+  if (conn.seq !== streamSeq || conn.finished || conn.endTimer !== null) return;
+  conn.endTimer = setTimeout(() => {
+    conn.endTimer = null;
+    if (conn.seq !== streamSeq || conn.finished) return;
+    if (conn.mode === "raw") finishStreamRaw(conn);
+    else finishStream(conn, null);
+  }, 0);
+}
+
+async function pumpStream(conn, readable) {
+  const reader = readable.getReader();
+  conn.reader = reader;
+  try {
+    for (;;) {
+      const chunk = await reader.read();
+      if (conn.seq !== streamSeq || conn.finished) return;
+      if (chunk.done) break;
+      let text = chunk.value;
+      if (typeof text !== "string") {
+        if (!conn.decoder) conn.decoder = new TextDecoder();
+        text = conn.decoder.decode(text, { stream: true });
+      }
+      ingestStreamChunk(conn, text);
+      if (conn.seq !== streamSeq || conn.finished) return;
+    }
+    if (conn.seq !== streamSeq || conn.finished) return;
+    if (!conn.mode) {
+      const trimmed = conn.probe.trimStart();
+      if (trimmed.startsWith("{")) {
+        conn.mode = "raw";
+        conn.raw = conn.probe;
+      } else if (trimmed) {
+        conn.mode = "sse";
+        markStreamOnline(conn);
+        consumeSSE(conn, conn.probe);
+      }
+      conn.probe = "";
+    }
+    if (conn.seq !== streamSeq || conn.finished) return;
+    if (conn.mode === "raw") finishStreamRaw(conn);
+    else finishStream(conn, null);
+  } catch (err) {
+    if (conn.seq !== streamSeq || conn.finished) return;
+    if (conn.mode === "raw") finishStreamRaw(conn);
+    else finishStream(conn, err instanceof Error ? err : new Error("stream read failed"));
+  } finally {
+    if (conn.reader === reader) conn.reader = null;
+    if (typeof reader.releaseLock === "function") {
+      try {
+        reader.releaseLock();
+      } catch (_) {
+      }
+    }
+  }
+}
+
+function openStream() {
+  if (streamActive || streamUnsupported) return;
+  const server = getServer();
+  const token = getToken();
+  if (!server || !token) return;
+  if (pollTimer !== null) {
+    clearTimeout(pollTimer);
+    pollTimer = null;
+  }
+  const conn = {
+    seq: ++streamSeq,
+    finished: false,
+    handle: null,
+    openTimer: null,
+    endTimer: null,
+    idleTimer: null,
+    reader: null,
+    decoder: null,
+    mode: "",
+    probe: "",
+    buffer: "",
+    raw: "",
+    status: 0,
+  };
+  streamActive = true;
+  activeStreamConn = conn;
+  conn.openTimer = setTimeout(() => {
+    conn.openTimer = null;
+    if (conn.seq !== streamSeq || conn.finished) return;
+    streamNoDataFailures += 1;
+    if (streamNoDataFailures >= 2) {
+      finishStream(conn, fallbackStreamError("stream did not deliver data"));
+      return;
+    }
+    finishStream(conn, new Error("stream did not deliver data"));
+  }, STREAM_OPEN_TIMEOUT_MS);
+  const handle = GM_xmlhttpRequest({
+    method: "GET",
+    url: server + streamPath(),
+    headers: {
+      "Authorization": "Bearer " + token,
+      "Accept": "text/event-stream",
+    },
+    responseType: "stream",
+    onloadstart(ev) {
+      if (conn.seq !== streamSeq || conn.finished) return;
+      const readable = ev && ev.response;
+      if (!readable || typeof readable.getReader !== "function") {
+        finishStream(conn, fallbackStreamError("stream response unavailable"));
+        return;
+      }
+      if (ev && typeof ev.status === "number" && ev.status > 0) conn.status = ev.status;
+      void pumpStream(conn, readable);
+    },
+    onreadystatechange(res) {
+      if (conn.seq !== streamSeq || conn.finished) return;
+      if (res && typeof res.status === "number" && res.status > 0) conn.status = res.status;
+      if (res && res.readyState === 4) markStreamEnded(conn);
+    },
+    onload(res) {
+      if (conn.seq !== streamSeq || conn.finished) return;
+      if (res && typeof res.status === "number" && res.status > 0) conn.status = res.status;
+      markStreamEnded(conn);
+    },
+    onloadend(res) {
+      if (conn.seq !== streamSeq || conn.finished) return;
+      if (res && typeof res.status === "number" && res.status > 0) conn.status = res.status;
+      markStreamEnded(conn);
+    },
+    onerror(res) {
+      if (conn.seq !== streamSeq || conn.finished) return;
+      let detail = "";
+      if (res && (res.error || res.statusText)) {
+        detail = ": " + (res.error || res.statusText);
+      }
+      finishStream(conn, new Error("network error" + detail));
+    },
+    ontimeout() {
+      if (conn.seq !== streamSeq || conn.finished) return;
+      finishStream(conn, new Error("stream request timed out"));
+    },
+    onabort() {
+      if (conn.seq !== streamSeq || conn.finished) return;
+      finishStream(conn, new Error("stream request aborted"));
+    },
+  });
+  conn.handle = handle || null;
+  if (conn.seq === streamSeq && !conn.finished) streamHandle = conn.handle;
+}
+
+async function runTick(forceNetwork, manual, waitMs) {
   pollOutbox();
   const config = { server: getServer(), token: getToken() };
   if (!config.server || !config.token) {
@@ -478,7 +965,7 @@ async function runTick(forceNetwork, manual) {
       if (outboxPending.get(key) === change) outboxPending.delete(key);
     }
   }
-  return (await pullRemote(config)) ? "more" : "done";
+  return (await pullRemote(config, waitMs)) ? "more" : "done";
 }
 
 function describeError(err) {
@@ -503,19 +990,56 @@ function resetBackoff() {
   runtime.failures = 0;
   runtime.retryAfter = 0;
   runtime.loggedError = "";
+  if (streamReconnectTimer !== null) {
+    clearTimeout(streamReconnectTimer);
+    streamReconnectTimer = null;
+  }
 }
 
-async function requestTick(forceNetwork, manual) {
+function abortActivePoll() {
+  const abort = activePollAbort;
+  activePollAbort = null;
+  if (!abort) return;
+  try {
+    abort();
+  } catch (_) {
+  }
+}
+
+function scheduleNextPoll() {
+  if (pollTimer !== null) return;
+  if (!getServer() || !getToken()) return;
+  const delay = Math.max(0, runtime.retryAfter - Date.now());
+  pollTimer = setTimeout(() => {
+    pollTimer = null;
+    const retryDelay = runtime.retryAfter - Date.now();
+    if (retryDelay > 0) {
+      scheduleNextPoll();
+      return;
+    }
+    if (!getServer() || !getToken()) return;
+    void requestTick(true, false, POLL_INTERVAL_MS);
+  }, delay);
+}
+
+async function requestTick(forceNetwork, manual, waitMs) {
+  waitMs = waitMs > 0 ? waitMs : 0;
   if (!manual && Date.now() < runtime.retryAfter) return;
   if (running) {
+    if (!rerun) {
+      rerunWaitMs = waitMs;
+    } else {
+      rerunWaitMs = Math.min(rerunWaitMs, waitMs);
+    }
     rerun = true;
     rerunForce = rerunForce || forceNetwork;
     rerunManual = rerunManual || manual;
+    if (manual || waitMs === 0) abortActivePoll();
     return;
   }
   running = true;
   try {
-    const outcome = await runTick(forceNetwork, manual);
+    const outcome = await runTick(forceNetwork, manual, waitMs);
     if (outcome === null || outcome === "skipped") return;
     runtime.failures = 0;
     runtime.retryAfter = 0;
@@ -524,16 +1048,29 @@ async function requestTick(forceNetwork, manual) {
     runtime.loggedError = "";
     if (manual) notify("Value Sync", "Sync complete for group " + GROUP + ".");
     if (outcome === "more") {
+      if (!rerun) {
+        rerunWaitMs = 0;
+      } else {
+        rerunWaitMs = Math.min(rerunWaitMs, 0);
+      }
       rerun = true;
       rerunForce = true;
     }
   } catch (err) {
-    if (err && err.reset) {
+    if (err && err.aborted) {
+      if (!rerun) {
+        rerun = true;
+        rerunForce = true;
+        rerunWaitMs = 0;
+      }
+    } else if (err && err.reset) {
       resetBackoff();
       state = freshState();
       saveState();
+      closeStream();
       rerun = true;
       rerunForce = true;
+      rerunWaitMs = 0;
     } else {
       recordError(err, manual);
     }
@@ -542,12 +1079,16 @@ async function requestTick(forceNetwork, manual) {
     if (rerun) {
       const nextForce = rerunForce;
       const nextManual = rerunManual;
+      const nextWaitMs = rerunWaitMs;
       rerun = false;
       rerunForce = false;
       rerunManual = false;
+      rerunWaitMs = 0;
       setTimeout(() => {
-        void requestTick(nextForce, nextManual);
+        void requestTick(nextForce, nextManual, nextWaitMs);
       }, 0);
+    } else {
+      scheduleBackground();
     }
   }
 }
@@ -605,6 +1146,8 @@ function registerMenus() {
       if (previous !== value) {
         state = freshState();
         saveState();
+        streamUnsupported = false;
+        closeStream();
       }
       resetBackoff();
       notify("Value Sync", "Server URL saved.");
@@ -621,6 +1164,7 @@ function registerMenus() {
     CAT_registerMenuInput("Value Sync: set API token", (input) => {
       if (typeof input !== "string") return;
       GM_setValue(KEY_TOKEN, input.trim());
+      closeStream();
       resetBackoff();
       notify("Value Sync", input.trim() ? "API token saved." : "API token cleared.");
       void requestTick(true, false);
@@ -654,13 +1198,12 @@ return new Promise((resolve, reject) => {
     startOutboxListener();
     registerMenus();
     setInterval(() => {
-      void requestTick(false, false);
+      pollOutbox();
+      if (outboxPending.size === 0 && pendingLocalChanges().length === 0) return;
+      void requestTick(false, false, 0);
     }, LOCAL_WATCH_INTERVAL_MS);
-    setInterval(() => {
-      void requestTick(true, false);
-    }, POLL_INTERVAL_MS);
     console.log("[vsync] engine started", { group: GROUP, storageName: STORAGE_NAME, server: getServer() });
-    void requestTick(true, false);
+    void requestTick(true, false, 0);
   } catch (err) {
     reject(err);
   }

@@ -15,6 +15,8 @@ import (
 	"regexp"
 	"strconv"
 	"strings"
+	"sync"
+	"time"
 
 	"scriptcat-value-sync/internal/config"
 	"scriptcat-value-sync/internal/store"
@@ -30,13 +32,20 @@ const (
 	maxRequestBytes      = 32 << 20
 	defaultPullLimit     = 500
 	maxPullLimit         = 1000
+	maxLongPollWait      = 300000
 )
 
 var groupRegexp = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9_-]{0,63}$`)
 
+var streamHeartbeatInterval = 20 * time.Second
+
+const streamWriteTimeout = 30 * time.Second
+
 type server struct {
-	store *store.Store
-	cfg   config.Config
+	store   *store.Store
+	cfg     config.Config
+	waitMu  sync.Mutex
+	waiters map[string]map[chan struct{}]struct{}
 }
 
 func NewHandler(data *store.Store, cfg config.Config) http.Handler {
@@ -46,7 +55,7 @@ func NewHandler(data *store.Store, cfg config.Config) http.Handler {
 	if cfg.LocalWatchIntervalMS <= 0 {
 		cfg.LocalWatchIntervalMS = 500
 	}
-	s := &server{store: data, cfg: cfg}
+	s := &server{store: data, cfg: cfg, waiters: make(map[string]map[chan struct{}]struct{})}
 	mux := http.NewServeMux()
 	mux.HandleFunc("GET /healthz", s.handleHealth)
 	mux.HandleFunc("GET /{$}", func(w http.ResponseWriter, r *http.Request) {
@@ -59,6 +68,7 @@ func NewHandler(data *store.Store, cfg config.Config) http.Handler {
 	mux.Handle("GET /api/v1/groups", s.requireToken(http.HandlerFunc(s.handleListGroups)))
 	mux.Handle("GET /api/v1/groups/{group}/changes", s.requireToken(http.HandlerFunc(s.handlePull)))
 	mux.Handle("POST /api/v1/groups/{group}/changes", s.requireToken(http.HandlerFunc(s.handlePush)))
+	mux.Handle("GET /api/v1/groups/{group}/stream", s.requireToken(http.HandlerFunc(s.handleStream)))
 	return securityHeaders(mux)
 }
 
@@ -284,6 +294,14 @@ func (s *server) handlePull(w http.ResponseWriter, r *http.Request) {
 		writeAPIError(w, http.StatusBadRequest, "limit must be an integer between 1 and 1000")
 		return
 	}
+	wait, err := parseQueryInt(r.URL.Query().Get("wait"), 0, 0, math.MaxInt64)
+	if err != nil {
+		writeAPIError(w, http.StatusBadRequest, "wait must be a non-negative integer")
+		return
+	}
+	if wait > maxLongPollWait {
+		wait = maxLongPollWait
+	}
 	if provided := r.URL.Query().Get("server"); provided != "" && provided != s.store.ServerID() {
 		writeJSON(w, http.StatusConflict, apiErrorBody{
 			Error:  "server identity changed; reset the client cursor",
@@ -292,20 +310,46 @@ func (s *server) handlePull(w http.ResponseWriter, r *http.Request) {
 		})
 		return
 	}
-	result, err := s.store.Pull(r.Context(), group, since, int(limit))
-	if err != nil {
-		slog.Error("pull changes", "group", group, "error", err)
-		writeAPIError(w, http.StatusInternalServerError, "failed to load changes")
-		return
+	var wake <-chan struct{}
+	unsubscribe := func() {}
+	if wait > 0 {
+		wake, unsubscribe = s.subscribe(group)
+		defer unsubscribe()
 	}
-	if since > result.Latest {
-		latest := result.Latest
-		writeJSON(w, http.StatusConflict, apiErrorBody{
-			Error:  "cursor is ahead of server state; reset the client cursor",
-			Code:   "cursor_ahead",
-			Latest: &latest,
-		})
-		return
+	var timer *time.Timer
+	var timedOut <-chan time.Time
+	if wait > 0 {
+		timer = time.NewTimer(time.Duration(wait) * time.Millisecond)
+		defer timer.Stop()
+		timedOut = timer.C
+	}
+	var result store.PullResult
+	for {
+		result, err = s.store.Pull(r.Context(), group, since, int(limit))
+		if err != nil {
+			slog.Error("pull changes", "group", group, "error", err)
+			writeAPIError(w, http.StatusInternalServerError, "failed to load changes")
+			return
+		}
+		if since > result.Latest {
+			latest := result.Latest
+			writeJSON(w, http.StatusConflict, apiErrorBody{
+				Error:  "cursor is ahead of server state; reset the client cursor",
+				Code:   "cursor_ahead",
+				Latest: &latest,
+			})
+			return
+		}
+		if len(result.Changes) > 0 || timedOut == nil {
+			break
+		}
+		select {
+		case <-wake:
+		case <-timedOut:
+			timedOut = nil
+		case <-r.Context().Done():
+			return
+		}
 	}
 	cursor := since
 	if len(result.Changes) > 0 {
@@ -341,6 +385,146 @@ func (s *server) handlePull(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusOK, resp)
 }
 
+func writeStreamEvent(rc *http.ResponseController, w http.ResponseWriter, event string, data []byte) error {
+	if err := rc.SetWriteDeadline(time.Now().Add(streamWriteTimeout)); err != nil && !errors.Is(err, http.ErrNotSupported) {
+		return err
+	}
+	if _, err := fmt.Fprintf(w, "event: %s\ndata: %s\n\n", event, data); err != nil {
+		return err
+	}
+	return rc.Flush()
+}
+
+func writeStreamComment(rc *http.ResponseController, w http.ResponseWriter, comment string) error {
+	if err := rc.SetWriteDeadline(time.Now().Add(streamWriteTimeout)); err != nil && !errors.Is(err, http.ErrNotSupported) {
+		return err
+	}
+	if _, err := fmt.Fprintf(w, ": %s\n\n", comment); err != nil {
+		return err
+	}
+	return rc.Flush()
+}
+
+func (s *server) startStream(w http.ResponseWriter) (*http.ResponseController, error) {
+	w.Header().Set("Content-Type", "text/event-stream; charset=utf-8")
+	w.Header().Set("Cache-Control", "no-store")
+	w.Header().Set("X-Accel-Buffering", "no")
+	rc := http.NewResponseController(w)
+	if err := rc.SetWriteDeadline(time.Now().Add(streamWriteTimeout)); err != nil && !errors.Is(err, http.ErrNotSupported) {
+		return nil, err
+	}
+	w.WriteHeader(http.StatusOK)
+	if err := rc.Flush(); err != nil {
+		return nil, err
+	}
+	if err := writeStreamComment(rc, w, "connected"); err != nil {
+		return nil, err
+	}
+	return rc, nil
+}
+
+func (s *server) writeStreamReset(w http.ResponseWriter, rc *http.ResponseController, body apiErrorBody) {
+	payload, err := json.Marshal(body)
+	if err != nil {
+		return
+	}
+	_ = writeStreamEvent(rc, w, "reset", payload)
+}
+
+func (s *server) handleStream(w http.ResponseWriter, r *http.Request) {
+	group := r.PathValue("group")
+	if !validGroup(group) {
+		writeAPIError(w, http.StatusBadRequest, "invalid group name")
+		return
+	}
+	since, err := parseQueryInt(r.URL.Query().Get("since"), 0, 0, math.MaxInt64)
+	if err != nil {
+		writeAPIError(w, http.StatusBadRequest, "since must be a non-negative integer")
+		return
+	}
+	limit, err := parseQueryInt(r.URL.Query().Get("limit"), defaultPullLimit, 1, maxPullLimit)
+	if err != nil {
+		writeAPIError(w, http.StatusBadRequest, "limit must be an integer between 1 and 1000")
+		return
+	}
+	rc, err := s.startStream(w)
+	if err != nil {
+		slog.Warn("start change stream", "group", group, "error", err)
+		return
+	}
+	if provided := r.URL.Query().Get("server"); provided != "" && provided != s.store.ServerID() {
+		s.writeStreamReset(w, rc, apiErrorBody{
+			Error:  "server identity changed; reset the client cursor",
+			Code:   "server_reset",
+			Server: s.store.ServerID(),
+		})
+		return
+	}
+	wake, unsubscribe := s.subscribe(group)
+	defer unsubscribe()
+	heartbeat := time.NewTicker(streamHeartbeatInterval)
+	defer heartbeat.Stop()
+	cursor := since
+	for {
+		result, err := s.store.Pull(r.Context(), group, cursor, int(limit))
+		if err != nil {
+			slog.Error("stream pull changes", "group", group, "error", err)
+			return
+		}
+		if cursor > result.Latest {
+			latest := result.Latest
+			s.writeStreamReset(w, rc, apiErrorBody{
+				Error:  "cursor is ahead of server state; reset the client cursor",
+				Code:   "cursor_ahead",
+				Latest: &latest,
+			})
+			return
+		}
+		if len(result.Changes) > 0 {
+			next := result.Changes[len(result.Changes)-1].Rev
+			resp := pullResponse{
+				Group:   group,
+				Server:  s.store.ServerID(),
+				Cursor:  next,
+				Latest:  result.Latest,
+				HasMore: result.HasMore,
+				Changes: make([]pullChange, 0, len(result.Changes)),
+			}
+			for _, change := range result.Changes {
+				item := pullChange{
+					Key:       change.Key,
+					Deleted:   change.Deleted,
+					Rev:       change.Rev,
+					UpdatedAt: change.UpdatedAt,
+				}
+				if !change.Deleted {
+					item.Value = json.RawMessage(change.Value)
+				}
+				resp.Changes = append(resp.Changes, item)
+			}
+			payload, err := json.Marshal(resp)
+			if err != nil {
+				slog.Error("encode stream changes", "group", group, "error", err)
+				return
+			}
+			if err := writeStreamEvent(rc, w, "changes", payload); err != nil {
+				return
+			}
+			cursor = next
+			continue
+		}
+		select {
+		case <-wake:
+		case <-heartbeat.C:
+			if err := writeStreamComment(rc, w, "keepalive"); err != nil {
+				return
+			}
+		case <-r.Context().Done():
+			return
+		}
+	}
+}
+
 type pushRequest struct {
 	Changes []pushChangeRequest `json:"changes"`
 }
@@ -367,6 +551,35 @@ type apiErrorBody struct {
 	Code   string `json:"code,omitempty"`
 	Latest *int64 `json:"latest,omitempty"`
 	Server string `json:"server,omitempty"`
+}
+
+func (s *server) subscribe(group string) (<-chan struct{}, func()) {
+	ch := make(chan struct{}, 1)
+	s.waitMu.Lock()
+	if s.waiters[group] == nil {
+		s.waiters[group] = make(map[chan struct{}]struct{})
+	}
+	s.waiters[group][ch] = struct{}{}
+	s.waitMu.Unlock()
+	return ch, func() {
+		s.waitMu.Lock()
+		delete(s.waiters[group], ch)
+		if len(s.waiters[group]) == 0 {
+			delete(s.waiters, group)
+		}
+		s.waitMu.Unlock()
+	}
+}
+
+func (s *server) notifyGroup(group string) {
+	s.waitMu.Lock()
+	for ch := range s.waiters[group] {
+		select {
+		case ch <- struct{}{}:
+		default:
+		}
+	}
+	s.waitMu.Unlock()
 }
 
 func (s *server) handlePush(w http.ResponseWriter, r *http.Request) {
@@ -434,6 +647,9 @@ func (s *server) handlePush(w http.ResponseWriter, r *http.Request) {
 		slog.Error("push changes", "group", group, "error", err)
 		writeAPIError(w, http.StatusInternalServerError, "failed to store changes")
 		return
+	}
+	if len(results) > 0 {
+		s.notifyGroup(group)
 	}
 	resp := pushResponse{Group: group, Results: make([]pushResultJSON, 0, len(results))}
 	for _, result := range results {

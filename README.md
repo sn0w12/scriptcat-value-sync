@@ -64,7 +64,8 @@ Use one group per independent pool of values. Each group gets its own engine scr
 ## How syncing works
 
 - The engine watches the shared local store every `LOCAL_WATCH_INTERVAL_MS` (default 500 ms). Local creates, updates, and deletes are pushed before any pull in the same cycle.
-- Remote changes are pulled every `POLL_INTERVAL_MS` (default 5000 ms) using a per-group cursor and `If-None-Match` with the `ETag` from the previous response, so unchanged polls return `304 Not Modified`.
+- Remote changes arrive over one held server-sent-events connection to `GET /api/v1/groups/{group}/stream`. The server pushes each change as an SSE `changes` event as soon as it lands and sends a keepalive comment every 20 seconds, so an idle browser makes one request for the whole session instead of polling. Local writes are pushed over the normal API and the stream delivers remote changes at the same time. A conflict on the stream is sent as a `reset` event and handled like a `409` from a pull.
+- If streaming is unavailable (an older server or a ScriptCat build without `responseType: "stream"`), the engine falls back to long polling with `wait=POLL_INTERVAL_MS` (default 55000 ms). The server holds an unchanged pull until a change lands or the wait expires, returning `200` with changes or `304 Not Modified` on timeout, then the engine reconnects. Local writes abort the held long poll so pushes are not delayed.
 - Conflicts resolve per key by last write wins in server receive order. Each write gets the next group revision and a server timestamp. Deletes are stored as tombstones so deleted keys do not come back from another browser.
 - On first run, state loss, or switching servers, local wins for keys that exist in both places. Keys only on the server are copied down, and every local key is pushed.
 - The engine keeps its cursor, per-key hashes, and ETag in the reserved key `__vsync__:state`. Server URL and token live in `__vsync__:server` and `__vsync__:token`. Keys starting with `__vsync__` never sync, and the server rejects them.
@@ -82,7 +83,7 @@ Use one group per independent pool of values. Each group gets its own engine scr
 | `ADDR` | `:8080` | Listen address. |
 | `DB_PATH` | `./data/value-sync.db` | SQLite database path. The Docker image sets `/data/value-sync.db`. |
 | `PUBLIC_URL` | empty | Origin such as `https://sync.example.com`, with no path, query, or credentials. Used for the served userscript and as its prefilled server URL. |
-| `POLL_INTERVAL_MS` | `5000` | Remote poll interval baked into the served userscript, 1000 to 3600000. |
+| `POLL_INTERVAL_MS` | `55000` | Idle long-poll wait baked into the served userscript for the fallback path, 1000 to 3600000. The server caps a single wait at 300000 ms. Keep the default below 60 s if a reverse proxy has a 60 s read timeout. |
 | `LOCAL_WATCH_INTERVAL_MS` | `500` | Local store watch interval baked into the served userscript, 100 to 60000. |
 
 The only runtime file is the SQLite database, opened in WAL mode with `synchronous=NORMAL`. It also stores the random server identity used to detect a replaced or recreated database. Back up the database file or the `/data` volume.
@@ -98,7 +99,8 @@ All `/api/v1/` endpoints require `Authorization: Bearer $SYNC_TOKEN`. Responses 
 | `GET /healthz` | Unauthenticated health check. |
 | `GET /api/v1/groups` | List groups with revision, live key count, tombstone count, and timestamps. |
 | `POST /api/v1/groups/{group}/changes` | Apply an ordered batch of changes. Each change is `{"key": "...", "value": <json>, "deleted": false}` or `{"key": "...", "deleted": true}`. Returns one `{key, rev, updatedAt}` per change. |
-| `GET /api/v1/groups/{group}/changes?since=<rev>&limit=<n>&server=<id>` | Return current entries with `rev > since` in ascending revision order. `limit` defaults to 500 and is capped at 1000. `server` is optional and carries the server identity the client last saw. Returns `group`, `server`, `cursor`, `latest`, `hasMore`, and `changes`. |
+| `GET /api/v1/groups/{group}/changes?since=<rev>&limit=<n>&server=<id>&wait=<ms>` | Return current entries with `rev > since` in ascending revision order. `limit` defaults to 500 and is capped at 1000. `server` is optional and carries the server identity the client last saw. `wait` is optional; when nothing changed yet, the server holds the request until a change is pushed to the group, the wait expires (capped at 300000 ms), or the client disconnects. Returns `group`, `server`, `cursor`, `latest`, `hasMore`, and `changes`. |
+| `GET /api/v1/groups/{group}/stream?since=<rev>&limit=<n>&server=<id>` | Server-sent events stream for the group. Sends `event: changes` with the same JSON payload as a pull whenever entries with `rev > since` appear, plus `: keepalive` comments every 20 seconds. A cursor ahead of the server or a mismatched `server` identity is sent as an `event: reset` frame and closes the stream. |
 | `GET /g/{group}/sync.user.js` | Render the engine userscript for a group. Also available as `/sync.user.js?group=<group>` and without `group` for `default`. |
 | `GET /` and `GET /g/{group}` | HTML setup page with the install link for the group. |
 
@@ -125,7 +127,7 @@ curl -sS -H "Authorization: Bearer $SYNC_TOKEN" \
 }
 ```
 
-The response carries `ETag: "<group>-<cursor>"`. Sending that value in `If-None-Match` returns `304 Not Modified` when the result for the cursor is unchanged. If the `server` parameter does not match the current server identity, the response is `409` with `code: "server_reset"` and the current `server` value. If `since` is greater than the group's latest revision, the response is `409` with `code: "cursor_ahead"` and `latest`. The engine resets its local sync state and bootstraps again on either conflict.
+The response carries `ETag: "<group>-<cursor>"`. Sending that value in `If-None-Match` returns `304 Not Modified` when the result for the cursor is unchanged. With `wait=<ms>`, an unchanged pull stays open until a change arrives (returning `200` with the changes and a new `ETag`) or the wait expires (returning `304` with the same `ETag`). If the `server` parameter does not match the current server identity, the response is `409` with `code: "server_reset"` and the current `server` value. If `since` is greater than the group's latest revision, the response is `409` with `code: "cursor_ahead"` and `latest`. The engine resets its local sync state and bootstraps again on either conflict.
 
 ### Push example
 
@@ -148,7 +150,8 @@ curl -sS -X POST -H "Authorization: Bearer $SYNC_TOKEN" \
 
 ## Operational notes
 
-- There is no TLS in the container. Put it behind an HTTPS reverse proxy for anything beyond a trusted LAN and set `PUBLIC_URL` to the external origin. When behind a proxy, the server also honors `X-Forwarded-Proto` and `X-Forwarded-Host` if `PUBLIC_URL` is empty.
+- There is no TLS in the container. Put it behind an HTTPS reverse proxy for anything beyond a trusted LAN and set `PUBLIC_URL` to the external origin. When behind a proxy, the server also honors `X-Forwarded-Proto` and `X-Forwarded-Host` if `PUBLIC_URL` is empty. The stream endpoint sets `X-Accel-Buffering: no` and writes a keepalive comment every 20 seconds; make sure the proxy does not buffer responses or apply a shorter idle read timeout. If the stream is cut or rejected the engine reconnects and, if streaming is unsupported, falls back to long polling after `POLL_INTERVAL_MS`.
+- Through a named Cloudflare Tunnel, SSE streams pass through as long as the origin sends `text/event-stream` frames; the 20 second keepalive stays under Cloudflare's quiet-connection timeout, and the engine reconnects if an edge restart drops the stream. Quick tunnels (`trycloudflare.com`) can buffer the whole response and break SSE; the engine detects that no stream bytes arrive, retries once, then falls back to long polling, which works because each long poll response completes.
 - The server trusts whoever holds `SYNC_TOKEN`. Every browser sharing the token can read and overwrite every group stored on the server.
 - The token is never baked into the served userscript. It is stored on each browser under the reserved shared key `__vsync__:token`, so any script that shares the same `@storageName` can read it.
 - Values are stored as plain JSON text in SQLite. Tombstones are kept indefinitely so stale browsers cannot resurrect deleted keys.

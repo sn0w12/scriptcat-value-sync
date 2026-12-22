@@ -1,6 +1,7 @@
 package server
 
 import (
+	"bufio"
 	"encoding/json"
 	"fmt"
 	"net/http"
@@ -8,6 +9,7 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 
 	"scriptcat-value-sync/internal/config"
 	"scriptcat-value-sync/internal/store"
@@ -624,6 +626,243 @@ func TestLandingPages(t *testing.T) {
 	rec = doRequest(t, handler, http.MethodGet, "/g/-bad", "", "", nil)
 	if rec.Code != http.StatusBadRequest {
 		t.Fatalf("invalid group landing status = %d", rec.Code)
+	}
+}
+
+func TestLongPoll(t *testing.T) {
+	handler := newTestHandler(t, nil)
+	srv := httptest.NewServer(handler)
+	t.Cleanup(srv.Close)
+	client := &http.Client{Timeout: 5 * time.Second}
+	pullURL := srv.URL + "/api/v1/groups/team/changes"
+
+	start := time.Now()
+	waitDone := make(chan *http.Response, 1)
+	waitErr := make(chan error, 1)
+	go func() {
+		req, _ := http.NewRequest(http.MethodGet, pullURL+"?since=0&wait=5000", nil)
+		req.Header.Set("Authorization", "Bearer secret-token")
+		req.Header.Set("If-None-Match", `"team-0"`)
+		resp, err := client.Do(req)
+		if err != nil {
+			waitErr <- err
+			return
+		}
+		waitDone <- resp
+	}()
+	select {
+	case resp := <-waitDone:
+		resp.Body.Close()
+		t.Fatal("long poll returned before a change arrived")
+	case err := <-waitErr:
+		t.Fatalf("long poll request: %v", err)
+	case <-time.After(100 * time.Millisecond):
+	}
+
+	pushRec := doRequest(t, handler, http.MethodPost, "/api/v1/groups/team/changes", "secret-token", `{"changes":[{"key":"greeting","value":"hello"}]}`, nil)
+	if pushRec.Code != http.StatusOK {
+		t.Fatalf("push status = %d, body = %s", pushRec.Code, pushRec.Body.String())
+	}
+	select {
+	case resp := <-waitDone:
+		defer resp.Body.Close()
+		if resp.StatusCode != http.StatusOK {
+			t.Fatalf("woken long poll status = %d, want 200", resp.StatusCode)
+		}
+		if resp.Header.Get("ETag") != `"team-1"` {
+			t.Fatalf("woken long poll ETag = %q", resp.Header.Get("ETag"))
+		}
+		var body map[string]any
+		if err := json.NewDecoder(resp.Body).Decode(&body); err != nil {
+			t.Fatalf("decode woken long poll: %v", err)
+		}
+		changes, _ := body["changes"].([]any)
+		if len(changes) != 1 || changes[0].(map[string]any)["key"] != "greeting" {
+			t.Fatalf("woken long poll changes = %#v", body["changes"])
+		}
+		if elapsed := time.Since(start); elapsed > 2*time.Second {
+			t.Fatalf("long poll wake took %v", elapsed)
+		}
+	case err := <-waitErr:
+		t.Fatalf("long poll request: %v", err)
+	case <-time.After(2 * time.Second):
+		t.Fatal("long poll did not wake after push")
+	}
+
+	timeoutStart := time.Now()
+	req, err := http.NewRequest(http.MethodGet, pullURL+"?since=1&wait=50", nil)
+	if err != nil {
+		t.Fatalf("new timeout request: %v", err)
+	}
+	req.Header.Set("Authorization", "Bearer secret-token")
+	req.Header.Set("If-None-Match", `"team-1"`)
+	resp, err := client.Do(req)
+	if err != nil {
+		t.Fatalf("timeout long poll: %v", err)
+	}
+	resp.Body.Close()
+	if resp.StatusCode != http.StatusNotModified {
+		t.Fatalf("timed out long poll status = %d, want 304", resp.StatusCode)
+	}
+	if elapsed := time.Since(timeoutStart); elapsed < 40*time.Millisecond {
+		t.Fatalf("long poll returned after %v, expected to wait for timeout", elapsed)
+	}
+
+	for _, query := range []string{"?since=1&wait=-1", "?since=1&wait=abc"} {
+		rec := doRequest(t, handler, http.MethodGet, "/api/v1/groups/team/changes"+query, "secret-token", "", nil)
+		if rec.Code != http.StatusBadRequest {
+			t.Fatalf("%s status = %d, want 400", query, rec.Code)
+		}
+	}
+}
+
+func nextSSEEvent(t *testing.T, reader *bufio.Reader) (string, string) {
+	t.Helper()
+	event := ""
+	var data []string
+	for {
+		line, err := reader.ReadString('\n')
+		if err != nil {
+			t.Fatalf("read SSE line: %v", err)
+		}
+		line = strings.TrimRight(line, "\r\n")
+		if line == "" {
+			if event != "" || len(data) > 0 {
+				return event, strings.Join(data, "\n")
+			}
+			continue
+		}
+		if strings.HasPrefix(line, ":") {
+			return "comment", strings.TrimSpace(strings.TrimPrefix(line, ":"))
+		}
+		if strings.HasPrefix(line, "event:") {
+			event = strings.TrimSpace(strings.TrimPrefix(line, "event:"))
+		} else if strings.HasPrefix(line, "data:") {
+			data = append(data, strings.TrimSpace(strings.TrimPrefix(line, "data:")))
+		}
+	}
+}
+
+func openStream(t *testing.T, client *http.Client, url string) *http.Response {
+	t.Helper()
+	req, err := http.NewRequest(http.MethodGet, url, nil)
+	if err != nil {
+		t.Fatalf("new stream request: %v", err)
+	}
+	req.Header.Set("Authorization", "Bearer secret-token")
+	resp, err := client.Do(req)
+	if err != nil {
+		t.Fatalf("stream request: %v", err)
+	}
+	t.Cleanup(func() {
+		resp.Body.Close()
+	})
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("stream status = %d, want 200", resp.StatusCode)
+	}
+	if ct := resp.Header.Get("Content-Type"); !strings.HasPrefix(ct, "text/event-stream") {
+		t.Fatalf("stream content type = %q", ct)
+	}
+	return resp
+}
+
+func TestStream(t *testing.T) {
+	handler := newTestHandler(t, nil)
+	srv := httptest.NewServer(handler)
+	t.Cleanup(srv.Close)
+	client := &http.Client{}
+
+	resp := openStream(t, client, srv.URL+"/api/v1/groups/team/stream?since=0")
+	if got := resp.Header.Get("X-Accel-Buffering"); got != "no" {
+		t.Fatalf("X-Accel-Buffering = %q", got)
+	}
+	reader := bufio.NewReader(resp.Body)
+	if event, comment := nextSSEEvent(t, reader); event != "comment" || comment != "connected" {
+		t.Fatalf("initial stream frame = %q %q", event, comment)
+	}
+
+	pushRec := doRequest(t, handler, http.MethodPost, "/api/v1/groups/team/changes", "secret-token", `{"changes":[{"key":"greeting","value":"hello"}]}`, nil)
+	if pushRec.Code != http.StatusOK {
+		t.Fatalf("push status = %d, body = %s", pushRec.Code, pushRec.Body.String())
+	}
+	event, data := nextSSEEvent(t, reader)
+	if event != "changes" {
+		t.Fatalf("first stream event = %q %q", event, data)
+	}
+	var pull map[string]any
+	if err := json.Unmarshal([]byte(data), &pull); err != nil {
+		t.Fatalf("decode stream event: %v", err)
+	}
+	changes, _ := pull["changes"].([]any)
+	if len(changes) != 1 || changes[0].(map[string]any)["key"] != "greeting" || int(pull["cursor"].(float64)) != 1 {
+		t.Fatalf("stream changes = %#v", pull)
+	}
+
+	pushRec = doRequest(t, handler, http.MethodPost, "/api/v1/groups/team/changes", "secret-token", `{"changes":[{"key":"count","value":2}]}`, nil)
+	if pushRec.Code != http.StatusOK {
+		t.Fatalf("second push status = %d", pushRec.Code)
+	}
+	event, data = nextSSEEvent(t, reader)
+	if event != "changes" {
+		t.Fatalf("second stream event = %q %q", event, data)
+	}
+	if err := json.Unmarshal([]byte(data), &pull); err != nil {
+		t.Fatalf("decode second stream event: %v", err)
+	}
+	if int(pull["cursor"].(float64)) != 2 || len(pull["changes"].([]any)) != 1 {
+		t.Fatalf("second stream changes = %#v", pull)
+	}
+
+	ahead := openStream(t, client, srv.URL+"/api/v1/groups/team/stream?since=99")
+	aheadReader := bufio.NewReader(ahead.Body)
+	if event, comment := nextSSEEvent(t, aheadReader); event != "comment" || comment != "connected" {
+		t.Fatalf("ahead initial frame = %q %q", event, comment)
+	}
+	event, data = nextSSEEvent(t, aheadReader)
+	if event != "reset" || !strings.Contains(data, `"cursor_ahead"`) {
+		t.Fatalf("ahead stream reset = %q %q", event, data)
+	}
+
+	identity := openStream(t, client, srv.URL+"/api/v1/groups/team/stream?since=0&server=wrong")
+	identityReader := bufio.NewReader(identity.Body)
+	if event, comment := nextSSEEvent(t, identityReader); event != "comment" || comment != "connected" {
+		t.Fatalf("identity initial frame = %q %q", event, comment)
+	}
+	event, data = nextSSEEvent(t, identityReader)
+	if event != "reset" || !strings.Contains(data, `"server_reset"`) {
+		t.Fatalf("identity stream reset = %q %q", event, data)
+	}
+
+	for _, tc := range []struct {
+		path   string
+		status int
+	}{
+		{"/api/v1/groups/team/stream?since=-1", http.StatusBadRequest},
+		{"/api/v1/groups/team/stream?limit=0", http.StatusBadRequest},
+		{"/api/v1/groups/-bad/stream", http.StatusBadRequest},
+	} {
+		rec := doRequest(t, handler, http.MethodGet, tc.path, "secret-token", "", nil)
+		if rec.Code != tc.status {
+			t.Fatalf("%s status = %d, want %d", tc.path, rec.Code, tc.status)
+		}
+	}
+}
+
+func TestStreamHeartbeat(t *testing.T) {
+	oldInterval := streamHeartbeatInterval
+	streamHeartbeatInterval = 30 * time.Millisecond
+	t.Cleanup(func() { streamHeartbeatInterval = oldInterval })
+
+	handler := newTestHandler(t, nil)
+	srv := httptest.NewServer(handler)
+	t.Cleanup(srv.Close)
+	resp := openStream(t, &http.Client{}, srv.URL+"/api/v1/groups/team/stream?since=0")
+	reader := bufio.NewReader(resp.Body)
+	if event, comment := nextSSEEvent(t, reader); event != "comment" || comment != "connected" {
+		t.Fatalf("initial stream frame = %q %q", event, comment)
+	}
+	if event, comment := nextSSEEvent(t, reader); event != "comment" || comment != "keepalive" {
+		t.Fatalf("heartbeat frame = %q %q", event, comment)
 	}
 }
 

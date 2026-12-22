@@ -45,7 +45,7 @@ func run() error {
 		Handler:           server.NewHandler(db, cfg),
 		ReadHeaderTimeout: 10 * time.Second,
 		ReadTimeout:       60 * time.Second,
-		WriteTimeout:      60 * time.Second,
+		WriteTimeout:      6 * time.Minute,
 		IdleTimeout:       120 * time.Second,
 	}
 

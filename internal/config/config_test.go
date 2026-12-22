@@ -15,7 +15,7 @@ func TestLoad(t *testing.T) {
 	if err != nil {
 		t.Fatalf("Load defaults: %v", err)
 	}
-	if cfg.Token != "token-123" || cfg.Addr != ":8080" || cfg.DBPath != "./data/value-sync.db" || cfg.PollIntervalMS != 5000 || cfg.LocalWatchIntervalMS != 500 {
+	if cfg.Token != "token-123" || cfg.Addr != ":8080" || cfg.DBPath != "./data/value-sync.db" || cfg.PollIntervalMS != 55000 || cfg.LocalWatchIntervalMS != 500 {
 		t.Fatalf("unexpected defaults: %+v", cfg)
 	}
 

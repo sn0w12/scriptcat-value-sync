@@ -6,7 +6,7 @@ import vm from "node:vm";
 
 const template = readFileSync(new URL("./engine.js", import.meta.url), "utf8");
 
-function renderEngine({ group, storageName, serverUrl, pollIntervalMS = 5000, localWatchIntervalMS = 500 }) {
+function renderEngine({ group, storageName, serverUrl, pollIntervalMS = 60000, localWatchIntervalMS = 500 }) {
   const values = {
     "{{.Version}}": "1.0.0",
     "{{.Group}}": group,
@@ -38,6 +38,8 @@ class FakeServer {
     this.token = token;
     this.serverId = "server-" + ++fakeServerCounter;
     this.groups = new Map();
+    this.waiters = new Map();
+    this.streamConnections = 0;
     this.log = [];
     this.http = createServer((req, res) => {
       this.handle(req, res).catch((err) => {
@@ -87,6 +89,113 @@ class FakeServer {
     return group;
   }
 
+  notify(name) {
+    const set = this.waiters.get(name);
+    if (!set) return;
+    this.waiters.delete(name);
+    for (const resolve of set) resolve();
+  }
+
+  waitForChange(name, ms, res) {
+    return new Promise((resolve) => {
+      let set = this.waiters.get(name);
+      if (!set) {
+        set = new Set();
+        this.waiters.set(name, set);
+      }
+      const finish = () => {
+        clearTimeout(timer);
+        res.off("close", finish);
+        const current = this.waiters.get(name);
+        if (current) {
+          current.delete(finish);
+          if (!current.size) this.waiters.delete(name);
+        }
+        resolve();
+      };
+      const timer = setTimeout(finish, ms);
+      res.once("close", finish);
+      set.add(finish);
+    });
+  }
+
+  waitForStreamChange(name, res) {
+    return new Promise((resolve) => {
+      let set = this.waiters.get(name);
+      if (!set) {
+        set = new Set();
+        this.waiters.set(name, set);
+      }
+      const finish = () => {
+        res.off("close", finish);
+        const current = this.waiters.get(name);
+        if (current) {
+          current.delete(finish);
+          if (!current.size) this.waiters.delete(name);
+        }
+        resolve();
+      };
+      res.once("close", finish);
+      set.add(finish);
+    });
+  }
+
+  async handleStream(name, url, req, res) {
+    this.streamConnections++;
+    const sendReset = (body) => {
+      if (res.destroyed || res.writableEnded) return;
+      res.write(`event: reset\ndata: ${JSON.stringify(body)}\n\n`);
+      res.end();
+    };
+    res.writeHead(200, {
+      "Content-Type": "text/event-stream; charset=utf-8",
+      "Cache-Control": "no-store",
+      "X-Accel-Buffering": "no",
+    });
+    res.write(": connected\n\n");
+    const since = Number(url.searchParams.get("since") || "0");
+    const limit = Number(url.searchParams.get("limit") || "500");
+    const providedServer = url.searchParams.get("server") || "";
+    if (providedServer && providedServer !== this.serverId) {
+      sendReset({ error: "server identity changed", code: "server_reset", server: this.serverId });
+      return;
+    }
+    const startServerId = this.serverId;
+    let cursor = since;
+    for (;;) {
+      if (res.destroyed || res.writableEnded) return;
+      if (this.serverId !== startServerId) {
+        sendReset({ error: "server identity changed", code: "server_reset", server: this.serverId });
+        return;
+      }
+      const group = this.groups.get(name);
+      const latest = group ? group.rev : 0;
+      if (cursor > latest) {
+        sendReset({ error: "cursor ahead", code: "cursor_ahead", latest });
+        return;
+      }
+      let entries = group
+        ? Array.from(group.entries.entries())
+            .filter(([, entry]) => entry.rev > cursor)
+            .sort((a, b) => a[1].rev - b[1].rev)
+        : [];
+      const hasMore = entries.length > limit;
+      entries = entries.slice(0, limit);
+      if (entries.length > 0) {
+        const next = entries[entries.length - 1][1].rev;
+        const changes = entries.map(([key, entry]) => {
+          const change = { key, deleted: entry.deleted, rev: entry.rev, updatedAt: entry.updatedAt };
+          if (!entry.deleted) change.value = entry.value;
+          return change;
+        });
+        res.write(`event: changes\ndata: ${JSON.stringify({ group: name, server: this.serverId, cursor: next, latest, hasMore, changes })}\n\n`);
+        cursor = next;
+        continue;
+      }
+      await this.waitForStreamChange(name, res);
+    }
+  }
+
   applyChanges(name, changes) {
     const group = this.ensureGroup(name);
     const results = [];
@@ -105,6 +214,7 @@ class FakeServer {
       });
       results.push({ key: change.key, rev: group.rev, updatedAt: Date.now() });
     }
+    if (results.length > 0) this.notify(name);
     return results;
   }
 
@@ -138,12 +248,20 @@ class FakeServer {
       send(401, { error: "unauthorized" });
       return;
     }
-    const match = /^\/api\/v1\/groups\/([^/]+)\/changes$/.exec(url.pathname);
+    const match = /^\/api\/v1\/groups\/([^/]+)\/(changes|stream)$/.exec(url.pathname);
     if (!match) {
       send(404, { error: "not found" });
       return;
     }
     const name = decodeURIComponent(match[1]);
+    if (match[2] === "stream") {
+      if (req.method !== "GET") {
+        send(405, { error: "method not allowed" });
+        return;
+      }
+      await this.handleStream(name, url, req, res);
+      return;
+    }
     if (req.method === "POST") {
       const chunks = [];
       for await (const chunk of req) chunks.push(chunk);
@@ -169,42 +287,57 @@ class FakeServer {
     if (req.method === "GET") {
       const since = Number(url.searchParams.get("since") || "0");
       const limit = Number(url.searchParams.get("limit") || "500");
+      const wait = Number(url.searchParams.get("wait") || "0");
       const providedServer = url.searchParams.get("server") || "";
       if (providedServer && providedServer !== this.serverId) {
         send(409, { error: "server identity changed", code: "server_reset", server: this.serverId });
         return;
       }
-      const group = this.groups.get(name);
-      const latest = group ? group.rev : 0;
-      if (since > latest) {
-        send(409, { error: "cursor ahead", code: "cursor_ahead", latest });
+      const read = () => {
+        const group = this.groups.get(name);
+        const latest = group ? group.rev : 0;
+        if (since > latest) return { conflict: true, latest };
+        let entries = group
+          ? Array.from(group.entries.entries())
+              .filter(([, entry]) => entry.rev > since)
+              .sort((a, b) => a[1].rev - b[1].rev)
+          : [];
+        const hasMore = entries.length > limit;
+        entries = entries.slice(0, limit);
+        const cursor = entries.length ? entries[entries.length - 1][1].rev : since;
+        const etag = `"${name}-${cursor}"`;
+        const ifNoneMatch = req.headers["if-none-match"] || "";
+        const matched = ifNoneMatch.split(",").some((part) => {
+          const candidate = part.trim().replace(/^W\//, "");
+          return candidate === "*" || candidate === etag;
+        });
+        return { conflict: false, latest, entries, hasMore, cursor, etag, matched };
+      };
+      let state = read();
+      if (state.conflict) {
+        send(409, { error: "cursor ahead", code: "cursor_ahead", latest: state.latest });
         return;
       }
-      let entries = group
-        ? Array.from(group.entries.entries())
-            .filter(([, entry]) => entry.rev > since)
-            .sort((a, b) => a[1].rev - b[1].rev)
-        : [];
-      const hasMore = entries.length > limit;
-      entries = entries.slice(0, limit);
-      const cursor = entries.length ? entries[entries.length - 1][1].rev : since;
-      const etag = `"${name}-${cursor}"`;
-      const ifNoneMatch = req.headers["if-none-match"] || "";
-      const matched = ifNoneMatch.split(",").some((part) => {
-        const candidate = part.trim().replace(/^W\//, "");
-        return candidate === "*" || candidate === etag;
-      });
-      if (matched) {
-        res.writeHead(304, { ETag: etag });
+      if (wait > 0 && state.entries.length === 0 && state.latest === since) {
+        await this.waitForChange(name, wait, res);
+        if (res.writableEnded || res.destroyed) return;
+        state = read();
+        if (state.conflict) {
+          send(409, { error: "cursor ahead", code: "cursor_ahead", latest: state.latest });
+          return;
+        }
+      }
+      if (state.matched) {
+        res.writeHead(304, { ETag: state.etag });
         res.end();
         return;
       }
-      const changes = entries.map(([key, entry]) => {
+      const changes = state.entries.map(([key, entry]) => {
         const change = { key, deleted: entry.deleted, rev: entry.rev, updatedAt: entry.updatedAt };
         if (!entry.deleted) change.value = entry.value;
         return change;
       });
-      send(200, { group: name, server: this.serverId, cursor, latest, hasMore, changes }, { ETag: etag });
+      send(200, { group: name, server: this.serverId, cursor: state.cursor, latest: state.latest, hasMore: state.hasMore, changes }, { ETag: state.etag });
       return;
     }
     send(405, { error: "method not allowed" });
@@ -223,11 +356,13 @@ function createBrowser(serverUrl, { hooks = {}, staleExternal = false } = {}) {
   const notifications = [];
   const intervals = [];
   const timeouts = [];
+  let timeoutSeq = 0;
   const logs = [];
   const clock = { now: 1_700_000_000_000 };
   let inflight = 0;
+  let longPollInflight = 0;
+  let streamInflight = 0;
   let activeLocalTick = null;
-  let activeRemoteTick = null;
 
   class FakeDate extends Date {
     constructor(...args) {
@@ -250,41 +385,124 @@ function createBrowser(serverUrl, { hooks = {}, staleExternal = false } = {}) {
   }
 
   function startXhr(options) {
-    inflight++;
+    const isStream = options.responseType === "stream";
+    const isLongPoll = !isStream && options.method === "GET" && Number(new URL(options.url).searchParams.get("wait") || "0") > 0;
+    if (isStream) streamInflight++;
+    else if (isLongPoll) longPollInflight++;
+    else inflight++;
+    let finished = false;
+    const finish = (callback, value) => {
+      if (finished) return;
+      finished = true;
+      if (isStream) streamInflight--;
+      else if (isLongPoll) longPollInflight--;
+      else inflight--;
+      if (typeof callback === "function") callback(value);
+    };
+    const controller = new AbortController();
     const headers = { ...(options.headers || {}) };
-    const init = { method: options.method, headers };
+    const init = { method: options.method, headers, signal: controller.signal };
     if (options.data !== undefined && options.data !== null) init.body = options.data;
     fetch(options.url, init)
       .then(async (response) => {
-        const text = await response.text();
         const responseHeaders = Array.from(response.headers.entries())
           .map(([key, value]) => `${key}: ${value}`)
           .join("\r\n");
+        if (isStream) {
+          if (hooks.unsupportedStream) {
+            if (typeof options.onloadstart === "function") {
+              options.onloadstart({ status: 0, responseHeaders: "", response: undefined });
+            }
+            finish(options.onabort);
+            return;
+          }
+          if (!response.body) {
+            finish(options.onerror, { error: "response body unavailable" });
+            return;
+          }
+          const reader = response.body.getReader();
+          const readable = new ReadableStream({
+            async pull(streamController) {
+              try {
+                const item = await reader.read();
+                if (finished) {
+                  try {
+                    streamController.close();
+                  } catch (_) {
+                  }
+                  return;
+                }
+                if (item.done) {
+                  finish(options.onload, { status: response.status, responseText: "", responseHeaders });
+                  try {
+                    streamController.close();
+                  } catch (_) {
+                  }
+                  return;
+                }
+                streamController.enqueue(item.value);
+              } catch (err) {
+                if (finished) {
+                  try {
+                    streamController.close();
+                  } catch (_) {
+                  }
+                  return;
+                }
+                if (controller.signal.aborted) finish(options.onabort);
+                else finish(options.onerror, { error: String(err) });
+                try {
+                  streamController.error(err);
+                } catch (_) {
+                }
+              }
+            },
+            cancel() {
+              reader.cancel().catch(() => {});
+            },
+          });
+          if (typeof options.onloadstart === "function") {
+            options.onloadstart({ status: 0, responseHeaders: "", response: readable });
+          }
+          return;
+        }
+        const text = await response.text();
         const result = { status: response.status, responseText: text, responseHeaders };
         if (hooks.beforeOnload) {
           await hooks.beforeOnload(options, result);
         }
-        inflight--;
-        options.onload(result);
+        finish(options.onload, result);
       })
       .catch((err) => {
-        inflight--;
-        options.onerror({ error: String(err) });
+        if (controller.signal.aborted) finish(options.onabort);
+        else finish(options.onerror, { error: String(err) });
       });
+    return {
+      abort() {
+        controller.abort();
+        finish(options.onabort);
+      },
+    };
   }
 
   const sandbox = {
     console: consoleMock,
     URL,
     TextEncoder,
+    TextDecoder,
     Date: FakeDate,
     setInterval(fn, ms) {
       intervals.push({ fn, ms });
       return intervals.length;
     },
     setTimeout(fn, ms) {
-      timeouts.push({ at: clock.now + ms, fn });
-      return timeouts.length;
+      const id = ++timeoutSeq;
+      timeouts.push({ id, at: clock.now + ms, fn });
+      return id;
+    },
+    clearTimeout(id) {
+      const index = timeouts.findIndex((item) => item.id === id);
+      if (index >= 0) timeouts.splice(index, 1);
     },
     GM_getValue(key, defaultValue) {
       const source = staleExternal ? cache : store;
@@ -325,7 +543,7 @@ function createBrowser(serverUrl, { hooks = {}, staleExternal = false } = {}) {
       notifications.push(clone(options));
     },
     GM_xmlhttpRequest(options) {
-      startXhr(options);
+      return startXhr(options);
     },
   };
 
@@ -339,6 +557,12 @@ function createBrowser(serverUrl, { hooks = {}, staleExternal = false } = {}) {
     get inflight() {
       return inflight;
     },
+    get longPollInflight() {
+      return longPollInflight;
+    },
+    get streamInflight() {
+      return streamInflight;
+    },
     loadEngine({ group, defaultServer = serverUrl, storageName = "vsync-" + group }) {
       const code = renderEngine({ group, storageName, serverUrl: defaultServer });
       const base = intervals.length;
@@ -348,7 +572,6 @@ function createBrowser(serverUrl, { hooks = {}, staleExternal = false } = {}) {
       }
       vm.runInNewContext("(function(){\n" + code + "\n})()", sandbox, { filename: `sync-engine-${group}.js` });
       activeLocalTick = intervals[base].fn;
-      activeRemoteTick = intervals[base + 1].fn;
     },
     callMenu(id, value) {
       const menu = menus.get(id);
@@ -393,7 +616,7 @@ function createBrowser(serverUrl, { hooks = {}, staleExternal = false } = {}) {
       activeLocalTick();
     },
     runRemote() {
-      activeRemoteTick();
+      browser.callMenu("vsync-sync-now");
     },
     flushTimeouts() {
       let ran = true;
@@ -742,8 +965,8 @@ test("quiet local watch ticks do not clear a previous failure or fake a sync", a
   a.advance(5000);
   const logBefore = server.log.length;
   a.runLocal();
-  await a.idle();
   assert.equal(server.log.length, logBefore, "no network activity for a quiet local tick");
+  await a.idle();
   a.callMenu("vsync-status");
   const stillFailed = a.lastNotification().text;
   assert.match(stillFailed, /Last error: unauthorized/);
@@ -798,9 +1021,9 @@ test("local writes made while a remote poll is in flight are not lost", async (t
   a.runLocal();
   await a.idle();
   assert.equal(a.getUser("race"), "local-second");
-  assert.equal(server.snapshot("team").race.value, "remote-later");
   a.runLocal();
   await a.idle();
+  await a.waitFor(() => server.snapshot("team").race?.value === "local-second");
   assert.equal(server.snapshot("team").race.value, "local-second");
   assert.equal(a.getUser("race"), "local-second");
 });
@@ -846,4 +1069,65 @@ test("outbox updates sync keys the engine cannot see through its local value cac
   await a.idle();
   assert.equal(a.store.get(key).postId, "201");
   assert.equal(server.snapshot("team")[key].value.postId, "201");
+});
+
+test("idle engine holds one stream and receives pushes without polling", async (t) => {
+  const server = await new FakeServer().start();
+  t.after(() => server.stop());
+  const a = await startBrowser(server);
+  assert.equal(a.streamInflight, 1, "one stream is held open while idle");
+  assert.equal(a.longPollInflight, 0);
+  const initialGets = server.log.filter((entry) => entry.method === "GET").length;
+  const initialStreams = server.streamConnections;
+
+  for (let i = 0; i < 10; i++) {
+    a.advance(5000);
+    a.runLocal();
+    await a.idle();
+  }
+  assert.equal(server.log.filter((entry) => entry.method === "GET").length, initialGets, "idle local ticks send no requests");
+  assert.equal(server.streamConnections, initialStreams, "idle engine does not reconnect the stream");
+  assert.equal(a.streamInflight, 1);
+
+  const b = await startBrowser(server);
+  assert.equal(b.streamInflight, 1);
+  const streamsBeforePush = server.streamConnections;
+  a.setUser("live", "pushed");
+  a.runLocal();
+  await a.idle();
+  await b.waitFor(() => b.getUser("live") === "pushed");
+  assert.equal(b.getUser("live"), "pushed");
+  assert.equal(server.streamConnections, streamsBeforePush, "push is delivered over the existing stream");
+});
+
+test("stream reset event recovers from a replaced server", async (t) => {
+  const server = await new FakeServer().start();
+  t.after(() => server.stop());
+  const a = await startBrowser(server);
+  a.setUser("local", "keep");
+  a.runLocal();
+  await a.idle();
+  assert.equal(server.snapshot("team").local.value, "keep");
+  const streamsBefore = server.streamConnections;
+
+  server.replace();
+  server.pushDirect("team", [{ key: "remote", value: 1 }]);
+  await a.waitFor(() => a.getUser("remote") === 1 && server.snapshot("team").local?.value === "keep");
+  assert.equal(a.getUser("local"), "keep");
+  assert.equal(server.snapshot("team").remote.value, 1);
+  await a.waitFor(() => server.streamConnections > streamsBefore);
+  assert.equal(a.streamInflight, 1);
+});
+
+test("falls back to long polling when streaming is unavailable", async (t) => {
+  const server = await new FakeServer().start();
+  t.after(() => server.stop());
+  const a = createBrowser(server.url, { hooks: { unsupportedStream: true } });
+  await startBrowser(server, { browser: a });
+  assert.equal(a.streamInflight, 0);
+  assert.equal(a.longPollInflight, 1, "engine falls back to a held long poll");
+  a.setUser("fallback", "ok");
+  a.runLocal();
+  await a.idle();
+  assert.equal(server.snapshot("team").fallback.value, "ok");
 });

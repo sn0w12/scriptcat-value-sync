@@ -23,7 +23,7 @@ func Load(getenv func(string) string) (Config, error) {
 		DBPath:               strings.TrimSpace(getenv("DB_PATH")),
 		Token:                strings.TrimSpace(getenv("SYNC_TOKEN")),
 		PublicURL:            strings.TrimSpace(getenv("PUBLIC_URL")),
-		PollIntervalMS:       5000,
+		PollIntervalMS:       55000,
 		LocalWatchIntervalMS: 500,
 	}
 	if cfg.Addr == "" {
